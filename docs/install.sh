@@ -6,8 +6,8 @@
 set -euo pipefail
 
 # release.sh pins these: this script only installs the exact zip it was released with.
-VERSION="1.1"
-SHA256="2d3cb3a046c3b4563b5c4381918cbf5bf3c86d9a59fa19ed4fd0d15aba2e1805"
+VERSION="1.2"
+SHA256="77bde4894722c25f4cfc91fafba0f322f8176f4ef97906b7dcb4f71aba584643"
 URL="${RM_ACTIVITY_ZIP:-https://github.com/rmmarketingmcc/rm-activity/releases/download/v$VERSION/RM-Activity.zip}"
 ID="dk.rmmarketing.rm-activity"
 DEST="$HOME/Applications"

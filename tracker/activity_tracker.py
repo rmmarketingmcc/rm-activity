@@ -27,7 +27,9 @@ The page has day, week, month, quarter and free date-range views (Rasmus 2026-11
 the last 31 with timeline and log, older ones with their totals only. Two cards answer "do I prioritise sales"
 and "how much do I switch": Sales and clients (a lead's time is sales, a client's is client work from the day its
 lead file says signed or won; measured against sales_target_percent, Rasmus: 30-40%) and Focus (switches per hour,
-a change of Claude chat in VS Code counted as one, focus blocks of 25+ minutes, what broke into them).
+a change of Claude chat in VS Code counted as one, focus blocks of 25+ minutes, what broke into them). Time per
+agent (Rasmus 2026-11-15: which agents need more work): a chat window's time goes to the agent its name was sorted
+under (scripts/chat_agents.py), other time to the agent whose tools it is in ('agents' in the settings).
 
 Permissions: launchd starts "RM Activity Tracker.app" (a 20-line C launcher built by install-helper),
 which runs this script as its child. macOS ties Accessibility and the Chrome permission to that app,
@@ -110,6 +112,7 @@ DK = ZoneInfo("Europe/Copenhagen")
 CF_UTF8 = 0x08000100
 
 TICK = 5            # seconds between samples
+CLOCK_FLOOR = 1767225600  # 1 Jan 2026: a clock before this is wrong (a crash restarted the Mac at 1976 on 14 Dec 2026)
 IDLE_LIMIT = 180    # no input this long = away
 SLEEP_GAP = 30      # a gap this long between two samples = the Mac slept or the loop stalled
 PAGE_EVERY = 300    # rebuild the page this often while running
@@ -188,6 +191,7 @@ class Categories:
                              "Social, video & games", "News"]) if n in self.names]
         self.window_switch = set(focus.get("window_switch_apps", ["Code", "Visual Studio Code", "Cursor"]))  # a new window = a switch
         self.client_cfg = cfg.get("clients", {})
+        self.agents_cfg = cfg.get("agents", {})
         self.mtime = CATEGORIES_PATH.stat().st_mtime
 
     def reload_if_changed(self) -> None:
@@ -631,9 +635,25 @@ def run() -> None:
     last_page = last_state = last_ax = last_cal = last_widget = 0.0
     cal_job: subprocess.Popen | None = None
     prefs_seen = 0.0
+    # The newest moment already saved. 14 Dec 2026 a crash restarted the Mac with its clock at 1976; the idle trim
+    # below then saw every saved row as "after the last input", cut them all to zero and deleted them (30 Oct to
+    # 14 Dec gone). A clock behind what is already saved records nothing until it is right again.
+    newest = con.execute("SELECT MAX(end_ts) FROM sessions WHERE end_ts < ?", (time.time() + 86400,)).fetchone()[0] or 0.0
+    clock_wrong = False
     log("started")
     while True:
         now = time.time()
+        if now < newest - 60 or now < CLOCK_FLOOR:
+            if not clock_wrong:
+                clock_wrong, cur = True, None
+                log(f"clock says {datetime.fromtimestamp(now):%Y-%m-%d %H:%M}, behind the newest saved activity "
+                    f"({datetime.fromtimestamp(newest):%Y-%m-%d %H:%M}): recording nothing until the clock is right")
+            time.sleep(TICK)
+            continue
+        if clock_wrong:
+            clock_wrong = False
+            log("clock is right again, recording")
+        newest = max(newest, now)
         try:
             if now - last_ax > 60:
                 last_ax = now
@@ -670,8 +690,11 @@ def run() -> None:
                 if cur:
                     if idle:  # trim everything after the last input, but never a call you sat listening to
                         last_input = max(now - idle, min(last_call, now))
-                        con.execute("UPDATE sessions SET end_ts=MAX(start_ts, ?) WHERE end_ts > ?", (last_input, last_input))
-                        con.execute("DELETE FROM sessions WHERE end_ts - start_ts < 1 AND start_ts >= ?", (last_input,))
+                        # only rows that end by now: a row "in the future" means the clock is wrong, never trim it
+                        con.execute("UPDATE sessions SET end_ts=MAX(start_ts, ?) WHERE end_ts > ? AND end_ts <= ?",
+                                    (last_input, last_input, now))
+                        con.execute("DELETE FROM sessions WHERE end_ts - start_ts < 1 AND start_ts >= ? AND start_ts <= ?",
+                                    (last_input, now))
                     cur = None
             else:  # incognito, login window: the previous stretch ends here, nothing new starts
                 if cur:
@@ -1043,6 +1066,7 @@ def signed_on(slug: str) -> tuple[bool, date | None]:
 
 SESSIONS_DIR = Path.home() / ".claude" / "projects"  # one folder per project, a .jsonl per session
 TITLES_PATH = OUT_DIR / "session_titles.json"
+CHAT_AGENTS_PATH = OUT_DIR / "chat_agents.json"  # which agent each chat is; written by scripts/chat_agents.py (RM only)
 _TITLE_RE = re.compile(rb'"(aiTitle|customTitle)":"((?:[^"\\]|\\.){1,300})"')
 _CUT_TITLE = re.compile("^(.+?)… - (.+)$")  # VS Code: '<tab name cut short>… - <workspace>'
 
@@ -1050,8 +1074,10 @@ _CUT_TITLE = re.compile("^(.+?)… - (.+)$")  # VS Code: '<tab name cut short>�
 class SessionTitles:
     """Claude Code session names in full. VS Code cuts a session's tab name ('All tracking setup for a…');
     the session file keeps the whole name ('All tracking setup for all clients // Consent Mode v2 ...'),
-    so the page shows it and the client match can find a client in it. Reads the last 512 KB of each
-    session file changed since the last read (names are written there over and over); cache on disk."""
+    so the page shows it and the client match can find a client in it. Every name a chat ever had is kept
+    (the tab-title sweep renames a chat when its topic moves, and the window showed the old name back then),
+    so a window title also finds its session (session_of: time per agent). Each file is read once in full,
+    then only from where the last read stopped; cache on disk."""
 
     def __init__(self, since: float) -> None:
         self.names: list[tuple[int, float, str]] = []  # (custom name first, newest first, name)
@@ -1059,50 +1085,71 @@ class SessionTitles:
             cache = json.loads(TITLES_PATH.read_text())
         except (OSError, ValueError):
             cache = {}
-        files, changed = {}, False
+        # [mtime, latest ai name, latest custom name, every name, bytes read]; older entries lack the last two
+        files, changed, now = {}, False, time.time()
         try:
             paths = list(SESSIONS_DIR.glob("*/*.jsonl"))
         except OSError:
             paths = []
         for p in paths:
+            key = f"{p.parent.name}/{p.name}"
+            old = cache.get(key)
             try:
                 st = p.stat()
                 if st.st_mtime < since:
+                    if old and now - st.st_mtime < 120 * 86400:
+                        files[key] = old  # kept for a longer window later (the page reads 31+ days, a report one week)
                     continue
-                key = f"{p.parent.name}/{p.name}"
-                old = cache.get(key)
-                if old and old[0] == st.st_mtime:
+                if old and old[0] == st.st_mtime and len(old) >= 5:
                     files[key] = old
                     continue
+                ok = old and len(old) >= 5 and old[4] <= st.st_size
+                ai, custom, seen = (old[1], old[2], list(old[3])) if ok else ("", "", [])
                 with open(p, "rb") as f:
-                    f.seek(max(0, st.st_size - 512 * 1024))
-                    chunk = f.read()
+                    f.seek(old[4] if ok else 0)
+                    carry = b""
+                    while True:
+                        chunk = f.read(8 << 20)
+                        if not chunk:
+                            break
+                        for kind, raw in _TITLE_RE.findall(carry + chunk):
+                            try:
+                                text = json.loads(b'"' + raw + b'"')
+                            except ValueError:
+                                continue
+                            if kind == b"aiTitle":
+                                ai = text
+                            else:
+                                custom = text
+                            if text in seen:
+                                seen.remove(text)
+                            seen.append(text)
+                        carry = chunk[-1024:]
             except OSError:
                 continue
-            ai = custom = ""
-            for kind, raw in _TITLE_RE.findall(chunk):
-                try:
-                    text = json.loads(b'"' + raw + b'"')
-                except ValueError:
-                    continue
-                if kind == b"aiTitle":
-                    ai = text
-                else:
-                    custom = text
-            files[f"{p.parent.name}/{p.name}"] = [st.st_mtime, ai, custom]
+            # re-read the last KB next time: a name being written right now may sit there half done
+            files[key] = [st.st_mtime, ai, custom, seen[-50:], max(0, st.st_size - 1024)]
             changed = True
         if changed or len(files) != len(cache):
             try:
                 TITLES_PATH.write_text(json.dumps(files, ensure_ascii=False))
             except OSError:
                 pass
-        for mtime, ai, custom in files.values():
+        files = {k: v for k, v in files.items() if v[0] >= since}
+        self.sid_of: dict[str, str] = {}  # every name a chat had (the tab-title sweep renames them) -> session id
+        for key, (mtime, ai, custom, *rest) in sorted(files.items(), key=lambda kv: kv[1][0]):
             if custom:
                 self.names.append((1, mtime, custom))
             if ai:
                 self.names.append((0, mtime, ai))
+            for n in (rest[0] if rest else [ai, custom]):
+                if n:
+                    self.sid_of[n] = Path(key).stem  # newest file last, so it wins
+                    if n not in (ai, custom):
+                        self.names.append((0, mtime, n))  # an earlier name: the window showed it back then
         self.names.sort(reverse=True)
         self._cache: dict[str, str] = {}
+        self._sid_cache: dict[str, str] = {}
 
     def expand(self, title: str) -> str:
         if "…" not in title:
@@ -1114,6 +1161,80 @@ class SessionTitles:
             hit = f"{full[:160]} - {m.group(2)}" if full else title
             self._cache[title] = hit
         return hit
+
+    def session_of(self, title: str) -> str:
+        """The session id behind a VS Code window title ('<chat name> - <workspace>'), '' if none is known."""
+        hit = self._sid_cache.get(title)
+        if hit is None:
+            name = (title.rsplit(" - ", 1)[0] if " - " in title else title).strip()
+            hit = self.sid_of.get(name, "")
+            stem = name.rstrip("…").strip()
+            if not hit and len(stem) >= 12:
+                hit = next((sid for n, sid in reversed(self.sid_of.items()) if n.startswith(stem)), "")
+            self._sid_cache[title] = hit
+        return hit
+
+
+class Agents:
+    """Time per agent (Rasmus 2026-11-15: "opdele min tid i mine forskellige agenter, så vi kan se, hvilke der måske
+    skal optimeres"). A Claude Code chat window goes to the agent chat_agents.json gives the name it showed (RM only:
+    scripts/chat_agents.py sorts every name a chat had, since a renamed chat moved topic), else its session's main
+    agent; any other stretch to the agent whose tools it is in (settings 'agents' >
+    'hands_on': a site, site/path, or app:<name or bundle id>; the longest match wins). '?' = a chat window not
+    sorted yet. Meetings and calls never count here."""
+
+    def __init__(self, cats: Categories) -> None:
+        cfg = cats.agents_cfg
+        try:
+            data = json.loads(CHAT_AGENTS_PATH.read_text(encoding="utf-8"))
+            self.mtime = CHAT_AGENTS_PATH.stat().st_mtime
+        except (OSError, ValueError):
+            data, self.mtime = {}, 0.0
+        self.names = {**data.get("agents", {}), **cfg.get("names", {})}
+        self.chat = {sid: v.get("agent", "") if isinstance(v, dict) else v  # session id -> its main agent
+                     for sid, v in data.get("chats", {}).items()}
+        self.by_name = data.get("names", {})  # chat name -> agent
+        self.msgs = data.get("msgs", {})  # agent -> {epoch hour: messages he wrote in its chats}
+        self._name_cache: dict[str, str] = {}
+        self.sites: list[tuple[str, str, str]] = []
+        self.apps: dict[str, str] = {}
+        for agent, items in cfg.get("hands_on", {}).items():
+            for it in items if isinstance(items, list) else []:
+                if it.startswith("app:"):
+                    self.apps[it[4:]] = agent
+                else:
+                    host, _, path = it.partition("/")
+                    self.sites.append((host, "/" + path if path else "", agent))
+        self.sites.sort(key=lambda x: -len(x[0]) - len(x[1]))
+        self.on = bool(self.chat or self.sites or self.apps)
+
+    def messages(self, a: float, b: float) -> dict[str, int]:
+        """Messages he wrote in each agent's chats between a and b (whole hours: an hour counts where it starts)."""
+        lo, hi = a / 3600, b / 3600
+        out = {k: sum(n for h, n in hours.items() if lo <= int(h) < hi) for k, hours in self.msgs.items()}
+        return {k: n for k, n in out.items() if n}
+
+    def of(self, app: str, bundle: str, host: str, path: str, title: str, cats: Categories,
+           titles: "SessionTitles | None") -> str:
+        if not self.on:
+            return ""
+        if app in cats.window_switch and not host:
+            if not self.chat:
+                return ""
+            hit = self._name_cache.get(title)
+            if hit is None:
+                name = (title.rsplit(" - ", 1)[0] if " - " in title else title).strip()
+                stem = name.rstrip("…").strip()
+                hit = self.by_name.get(name) or (next((a for n, a in self.by_name.items() if n.startswith(stem)), "")
+                                                 if name.endswith("…") and len(stem) >= 12 else "")
+                if not hit:
+                    sid = titles.session_of(title) if titles is not None and title else ""
+                    hit = self.chat.get(sid, "?")
+                self._name_cache[title] = hit
+            return hit
+        if host:
+            return next((a for h, pre, a in self.sites if (host == h or host.endswith("." + h)) and path.startswith(pre)), "")
+        return self.apps.get(bundle) or self.apps.get(app, "")
 
 
 # ---------------------------------------------------------------- days and weeks
@@ -1179,7 +1300,7 @@ def focus_stats(segs: list[dict], cats: Categories, places: list[dict] | None = 
 
 
 def summarize(ps: list[tuple], cats: Categories, with_segs: bool = False) -> dict:
-    """Add up pieces (a, b, app, host, path, title, cat, client, call, meeting, kind): categories, clients,
+    """Add up pieces (a, b, app, host, path, title, cat, client, call, meeting, kind, agent): categories, clients,
     sites with their pages, apps with their windows, time per kind of client (kinds: sales, client, team,
     prospecting = no client in the sales category, '' = no client; [all, in meetings]) and, for a day, the
     stretches for the timeline/log and the focus numbers."""
@@ -1189,8 +1310,9 @@ def summarize(ps: list[tuple], cats: Categories, with_segs: bool = False) -> dic
     apps: dict[str, list] = {}
     clients: dict[str, list] = {}
     kinds: dict[str, list] = defaultdict(lambda: [0.0, 0.0])
+    agents: dict[str, list] = {}  # agent: [in chats, by hand, Counter((chat name or tool, "chat"|"tool"))]
     cat_total = [0.0] * (cats.other + 1)
-    for a, b, app, host, path, title, cat, client, call, m, kind in ps:
+    for a, b, app, host, path, title, cat, client, call, m, kind, agent in ps:
         secs = b - a
         label = host or app
         cat_total[cat] += secs
@@ -1198,6 +1320,11 @@ def summarize(ps: list[tuple], cats: Categories, with_segs: bool = False) -> dic
         k[0] += secs
         if cat == cats.meetings:
             k[1] += secs
+        if agent:
+            ag = agents.setdefault(agent, [0.0, 0.0, Counter()])
+            in_chat = app in cats.window_switch and not host
+            ag[0 if in_chat else 1] += secs
+            ag[2][((title.rsplit(" - ", 1)[0] if " - " in title else title) or app, "chat") if in_chat else (host or app, "tool")] += secs
         entry = apps.setdefault(app, [0.0, Counter()])
         entry[0] += secs
         if title and not host:  # window titles; a browser's pages live under sites
@@ -1241,6 +1368,8 @@ def summarize(ps: list[tuple], cats: Categories, with_segs: bool = False) -> dic
         "apps": [[app, round(v[0]), [[t, round(s)] for t, s in v[1].most_common(10) if s >= 1]]
                  for app, v in sorted(apps.items(), key=lambda kv: -kv[1][0])[:15]],
         "kinds": {k: [round(v[0]), round(v[1])] for k, v in kinds.items()},
+        "agents": {k: [round(v[0]), round(v[1]), [[w, kind, round(s)] for (w, kind), s in v[2].most_common(10) if s >= 1]]
+                   for k, v in agents.items()},
     }
     if with_segs:
         out["focus"] = focus_stats(segs, cats, places)
@@ -1286,6 +1415,7 @@ def build(rows: list[tuple], first: date, last: date, cats: Categories, clients:
                     m["seen"] += b - a
                 cut.append((a, b, app, bundle, host, path, title, call, m))
 
+    agents = Agents(cats)
     pieces: dict[date, list] = defaultdict(list)
     for a, b, app, bundle, host, path, title, call, m in cut:
         cat = cats.of(app, bundle, host)
@@ -1298,12 +1428,14 @@ def build(rows: list[tuple], first: date, last: date, cats: Categories, clients:
         else:
             m = None if not in_meeting else m
             client = clients.of(host, path, title)
+        agent = "" if cat == cats.meetings else agents.of(app, bundle, host, path, title, cats, titles)
         d = day_of(a)
         while d <= last:
             t0, t1 = day_start(d), day_start(d + timedelta(days=1))
             x, y = max(a, t0), min(b, t1)
             if y > x and d >= first:
-                pieces[d].append((x - t0, y - t0, app, host, path, title, cat, client, call, m, clients.kind(client, d)))
+                pieces[d].append((x - t0, y - t0, app, host, path, title, cat, client, call, m, clients.kind(client, d),
+                                  agent))
             if b <= t1:
                 break
             d += timedelta(days=1)
@@ -1323,7 +1455,7 @@ def build(rows: list[tuple], first: date, last: date, cats: Categories, clients:
                 round(m["tracked"]), kind_of(m), clients.kind(m["client"], d)]
                for m in meetings if t0 <= m["s"] < t1]
         runs: list[list] = []
-        for a, b, app, host, path, title, cat, client, call, m, _kind in ps:
+        for a, b, app, host, path, title, cat, client, call, m, _kind, _agent in ps:
             if not call or m is not None:
                 continue
             r = runs[-1] if runs else None
@@ -1343,6 +1475,8 @@ def build(rows: list[tuple], first: date, last: date, cats: Categories, clients:
     while d <= last:
         ps = pieces.get(d, [])
         day = {"t0": day_start(d), **summarize(ps, cats, with_segs=True), "meetings": meeting_rows(d, ps)}
+        if agents.msgs:
+            day["agent_msgs"] = agents.messages(day_start(d), day_start(d + timedelta(days=1)))
         days[d] = day
         w = weeks.setdefault(week_key(d), {"start": (d - timedelta(days=d.weekday())).isoformat(), "days": [],
                                            "pieces": [], "meetings": []})
@@ -1353,13 +1487,32 @@ def build(rows: list[tuple], first: date, last: date, cats: Categories, clients:
     for w in weeks.values():
         w.update(summarize(w.pop("pieces"), cats), active_days=sum(1 for k in w["days"] if days[date.fromisoformat(k)]["total"]))
     allp = [p for ps in pieces.values() for p in ps]
-    span = {**summarize(allp, cats), "meetings": [r for v in days.values() for r in v["meetings"]]}
+    span = {**summarize(allp, cats), "meetings": [r for v in days.values() for r in v["meetings"]],
+            "agent_msgs": agents.messages(day_start(first), day_start(last + timedelta(days=1))) if agents.msgs else {}}
     return {"days": days, "weeks": weeks, "span": span}
 
 
 def first_day(con: sqlite3.Connection) -> date | None:
     row = con.execute("SELECT MIN(start_ts) FROM sessions").fetchone()
     return day_of(row[0]) if row and row[0] else None
+
+
+def agent_time(start: date, end: date) -> dict:
+    """His time per agent from start to end (dates, both included), for the agents' weekly loop (the Monday
+    scoreboard and Agent Map, the Saturday chat review): {agent id: {"name", "chats", "hand" (seconds), "msgs",
+    "top": [[chat name or tool, "chat"|"tool", seconds]]}}, agents only (not private, team, none or '?')."""
+    cats = Categories()
+    con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    try:
+        rows = load_rows(con, day_start(start), day_start(end + timedelta(days=1)))
+    finally:
+        con.close()
+    span = build(rows, start, end, cats, Clients(cats.client_cfg), load_meetings(), SessionTitles(day_start(start) - 86400))["span"]
+    names, msgs = Agents(cats).names, span.get("agent_msgs", {})
+    return {k: {"name": names[k], "chats": c, "hand": h, "msgs": msgs.get(k, 0), "top": items[:6]}
+            for k, (c, h, items) in sorted(span.get("agents", {}).items(), key=lambda kv: -(kv[1][0] + kv[1][1]))
+            if k in names} | {k: {"name": names[k], "chats": 0, "hand": 0, "msgs": n, "top": []}
+                              for k, n in msgs.items() if k in names and k not in span.get("agents", {})}
 
 
 # ---------------------------------------------------------------- report (terminal)
@@ -1443,6 +1596,19 @@ def report(con: sqlite3.Connection, cats: Categories, start: date, end: date, to
             gap = (f"under: {fmt_dur(lo / 100 * total - sales)} more of this time on sales would reach {lo:g}%" if share < lo
                    else "above it" if share > hi else "on target")
             print(f"  Sales {share:.0f}% against a target of {lo:g}-{hi:g}%: {gap}")
+
+    ag, names_ag, msg_ag = span.get("agents", {}), Agents(cats).names, span.get("agent_msgs", {})
+    rows_ag = sorted(((k, v) for k, v in ag.items() if k in names_ag), key=lambda kv: -(kv[1][0] + kv[1][1]))
+    if rows_ag:
+        tot_ag = sum(v[0] + v[1] for _, v in rows_ag)
+        print(f"\nBy agent ({fmt_dur(tot_ag)}; in Claude chats / by hand in its tools / messages you wrote; meetings left out):")
+        for k, (c, h, items) in rows_ag:
+            top_items = ", ".join(w for w, _kind, _s in items[:3])
+            print(f"  {names_ag[k]:<14}{fmt_dur(c + h):>9}  {(c + h) / tot_ag:>4.0%}  chats {fmt_dur(c):>7}  by hand {fmt_dur(h):>7}"
+                  f"  {msg_ag.get(k, 0):>4} msgs  {top_items[:80]}")
+        rest = [f"{k} {fmt_dur(v[0] + v[1])}" for k, v in ag.items() if k not in names_ag]
+        if rest:
+            print(f"  Not an agent: {', '.join(rest)}")
 
     fs = [v["focus"] for v in days.values() if v.get("focus")]
     solo = sum(f["solo"] for f in fs)
@@ -1535,6 +1701,7 @@ def slim_day(day: dict) -> dict:
     out["clients"] = [[n, s, items[:5]] for n, s, items in day["clients"]]
     out["sites"] = [[h, s, c, pgs[:5]] for h, s, c, pgs in day["sites"][:15]]
     out["apps"] = [[a, s, wins[:5]] for a, s, wins in day["apps"][:10]]
+    out["agents"] = {k: [c, h, items[:4]] for k, (c, h, items) in day.get("agents", {}).items()}
     return out
 
 
@@ -1549,7 +1716,7 @@ def old_days(con: sqlite3.Connection, cats: Categories, clients: Clients, meetin
     if last < first:
         return {}
     cut = day_start(last + timedelta(days=1))
-    key = hashlib.sha256(json.dumps([CATEGORIES_PATH.stat().st_mtime, day_hm(), sorted(clients.kind_of.items(), key=str),
+    key = hashlib.sha256(json.dumps([CATEGORIES_PATH.stat().st_mtime, Agents(cats).mtime, day_hm(), sorted(clients.kind_of.items(), key=str),
                                      [m for m in meetings if m["s"] < cut]], default=str, sort_keys=True).encode()).hexdigest()
     if _OLD_DAYS["key"] != key:
         _OLD_DAYS.update(key=key, days={})
@@ -1585,6 +1752,7 @@ def build_page(con: sqlite3.Connection, cats: Categories) -> Path:
         "meetings_cat": cats.meetings,
         "sales_cat": cats.sales,
         "sales_target": cats.sales_target,
+        "agent_names": Agents(cats).names,
         "interrupters": cats.interrupters,
         "focus_block": cats.focus_block,
         "team": clients.team,
@@ -1661,6 +1829,20 @@ def build_widget(con: sqlite3.Connection, cats: Categories) -> Path:
                  "days": [[(monday + timedelta(days=i)).isoformat(),
                            built["days"][monday + timedelta(days=i)]["total"] if monday + timedelta(days=i) <= today else None]
                           for i in range(7)]},
+        # Sales share and focus (2026-11-26, for a widget tile): sales = leads + the sales category with no lead named.
+        "sales": {"today": sum(day["kinds"].get(k, [0, 0])[0] for k in ("sales", "prospecting")),
+                  "week": sum(week["kinds"].get(k, [0, 0])[0] for k in ("sales", "prospecting")),
+                  "target": list(cats.sales_target or [])},
+        # Time per agent (chats + by hand, meetings left out) and meeting time per kind (2026-11-26, for a widget tile).
+        "agents": {"today": {k: round(v[0] + v[1]) for k, v in (day.get("agents") or {}).items()},
+                   "week": {k: round(v[0] + v[1]) for k, v in (week.get("agents") or {}).items()}},
+        "meet_kinds": {"today": {k: round(v[1]) for k, v in (day.get("kinds") or {}).items()},
+                       "week": {k: round(v[1]) for k, v in (week.get("kinds") or {}).items()}},
+        "agent_days": [[d.isoformat(), {k: round(v[0] + v[1]) for k, v in (built["days"][d].get("agents") or {}).items()},
+                        {k: round(v[1]) for k, v in (built["days"][d].get("kinds") or {}).items()}]
+                       for d in (monday + timedelta(days=i) for i in range(7)) if d <= today and d in built["days"]],
+        "focus": {k: (day.get("focus") or {}).get(k, 0) for k in ("solo", "focus", "switches")}
+                 | {"blocks": len((day.get("focus") or {}).get("blocks", [])), "block_min": cats.focus_block // 60},
     }
     tmp = WIDGET_JSON.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
@@ -1686,8 +1868,8 @@ def install_widget() -> None:
         with open(app / "Contents" / "Info.plist", "wb") as f:
             plistlib.dump({
                 "CFBundleIdentifier": WIDGET_ID, "CFBundleName": "RM Activity", "CFBundleDisplayName": "RM Activity",
-                "CFBundleExecutable": exe_name, "CFBundlePackageType": "APPL", "CFBundleVersion": "3",
-                "CFBundleShortVersionString": "2.1", "CFBundleIconFile": "AppIcon",
+                "CFBundleExecutable": exe_name, "CFBundlePackageType": "APPL", "CFBundleVersion": "4",
+                "CFBundleShortVersionString": "2.2", "CFBundleIconFile": "AppIcon",
                 "NSHighResolutionCapable": True, "LSMinimumSystemVersion": "13.0",
                 "RMDataDir": str(OUT_DIR), "RMPage": str(PAGE_PATH),
             }, f)
@@ -1905,6 +2087,9 @@ ul.fb{margin:4px 0 0;padding-left:18px;font-size:14px}ul.fb li{margin:5px 0}
 .gband{position:absolute;top:0;bottom:0;border-left:2px solid var(--ink);border-right:2px solid var(--ink);background:color-mix(in srgb,var(--ink) 12%,transparent)}
 .gscale{position:relative;height:18px;margin-bottom:4px;font-size:12px;color:var(--faint)}.gscale span{position:absolute;white-space:nowrap}
 .gapn{font-weight:500}
+.trk.two{display:flex;gap:2px}.trk.two .b{flex:none}
+.row.hdr{padding:0;font-size:11.5px;color:var(--faint)}.row.hdr .val,.row.hdr .pct{text-align:right}
+.legend.mini2{margin:2px 0 8px}
 :root{color-scheme:light dark}:root[data-theme="light"]{color-scheme:light}:root[data-theme="dark"]{color-scheme:dark}
 @media (max-width:760px){.tiles{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}.wrap,.bar .in{padding-left:16px;padding-right:16px}
 .row{grid-template-columns:minmax(90px,130px) 1fr 64px}.row .pct{display:none}.hero h1{min-width:0;font-size:21px}td.t{max-width:160px}.bar .when{display:none}
@@ -1932,6 +2117,7 @@ ul.fb{margin:4px 0 0;padding-left:18px;font-size:14px}ul.fb li{margin:5px 0}
     <section class="card" id="salescard"><h2>Sales and clients</h2><div id="sales"></div></section>
     <section class="card"><h2>Focus</h2><div id="focus"></div></section>
   </div>
+  <section class="card" id="agentcard" hidden><h2>Time per agent <span class="pct">(click an agent for its chats and tools)</span></h2><div id="agents"></div></section>
   <div class="grid2">
     <section class="card"><h2>By category</h2><div id="cats"></div></section>
     <section class="card"><h2>By client <span class="pct">(click a client for what it was)</span></h2><div id="clients"></div></section>
@@ -1948,6 +2134,7 @@ ul.fb{margin:4px 0 0;padding-left:18px;font-size:14px}ul.fb li{margin:5px 0}
   <p class="foot">Meetings and calls: while an app records from the microphone (Meet in Chrome, Zoom, WhatsApp, a phone call through the Mac) the time counts as a meeting whatever window is in front, and listening without touching the keyboard still counts. Dictation and screen recording are not calls. Booked meetings come from your calendar (events with at least one other guest); before 9 November there was no microphone data, so a booked meeting counts when its slot shows the meeting tab, a meeting app or Meet's picture-in-picture window for 2 minutes or more.
   Clients: a meeting goes by its guests' mail addresses, anything else by a client's name or domain in the page title, address or window title (your client list in the settings file). Claude Code sessions show their full name, not the shortened tab name.
   Sales and clients: a lead's time is sales; a client's time is client work from the day its stage reached signed or won (the lead file), so the meetings that won a client stay sales. Time in the sales category with no lead named (LinkedIn, Sales Coach) counts as sales too.
+  Time per agent: a Claude Code chat counts for the agent whose area its work is mostly in (scripts/chat_agents.py sorts each chat from your messages); other time counts when it is in an agent's own tools (agents in the settings). Meetings and calls are left out.
   Focus: solo work only (meetings and calls left out). A switch is landing on another app, site or Claude chat for 10 seconds or more; a focus block is 25 minutes or more on one category, where visits elsewhere under 2 minutes do not end it.
   Incognito windows are never recorded. Safari counts as app time only, because a private Safari window cannot be told apart from a normal one.
   The clock stops after 3 minutes without keyboard or mouse (90 minutes in meetings, calls and video), and when the screen locks or the Mac sleeps. The timeline and the log are kept for the last 31 days; every total reaches back to the first day.
@@ -2017,8 +2204,8 @@ const topList = (map, n) => [...map].sort((a, b) => b[1] - a[1]).slice(0, n);
 function merge(keys) {
   const id = `${keys[0]}_${keys[keys.length - 1]}`;
   if (MERGED.has(id)) return MERGED.get(id);
-  const o = {total: 0, cats: CATS.map(() => 0), days: keys, active_days: 0, meetings: [], kinds: {}};
-  const cl = new Map(), st = new Map(), ap = new Map();
+  const o = {total: 0, cats: CATS.map(() => 0), days: keys, active_days: 0, meetings: [], kinds: {}, agent_msgs: {}};
+  const cl = new Map(), st = new Map(), ap = new Map(), ag = new Map();
   for (const k of keys) {
     const d = D.days[k];
     o.total += d.total; if (d.total) o.active_days++;
@@ -2042,7 +2229,14 @@ function merge(keys) {
     }
     o.meetings.push(...d.meetings);
     for (const [kk, v] of Object.entries(d.kinds || {})) { const t = o.kinds[kk] || (o.kinds[kk] = [0, 0]); t[0] += v[0]; t[1] += v[1]; }
+    for (const [kk, n] of Object.entries(d.agent_msgs || {})) o.agent_msgs[kk] = (o.agent_msgs[kk] || 0) + n;
+    for (const [kk, [c, h, items]] of Object.entries(d.agents || {})) {
+      let t = ag.get(kk); if (!t) ag.set(kk, t = {c: 0, h: 0, items: new Map()});
+      t.c += c; t.h += h;
+      for (const [w, kind, s] of items) { const ik = w + '\u0001' + kind; t.items.set(ik, (t.items.get(ik) || 0) + s); }
+    }
   }
+  o.agents = Object.fromEntries([...ag].map(([kk, t]) => [kk, [t.c, t.h, topList(t.items, 10).map(([ik, s]) => [...ik.split('\u0001'), s])]]));
   o.clients = [...cl].sort((a, b) => b[1].secs - a[1].secs).map(([n, c]) => [n, c.secs, topList(c.items, 10).map(([ik, s]) => [...ik.split('\u0001'), s])]);
   o.sites = [...st].sort((a, b) => b[1].secs - a[1].secs).slice(0, 40).map(([h, s]) => [h, s.secs, topList(s.cats, 1)[0][0],
     [...s.pages].sort((a, b) => b[1].secs - a[1].secs).slice(0, 12).map(([path, p]) => [p.title, path, p.secs])]);
@@ -2233,6 +2427,40 @@ function targetBar(sales, total, [lo, hi]) {  // the sales share against the tar
   const gap = share < lo ? `${Math.round(lo - share)} points under your target. Moving ${dur(lo / 100 * total - sales)} from other work to sales would have reached ${lo}%.`
     : share > hi ? `Above your ${lo}-${hi}% target.` : `On target (${lo}-${hi}%).`;
   return [trk, scale, el('p', share < lo ? 'note gapn' : 'note', gap)];
+}
+
+const topMsg = (M, N) => Object.keys(M).filter(k => N[k]).sort((a, b) => M[b] - M[a])[0];
+const OTHER_AGENTS = {private: 'private', team: 'team', none: 'no single area', '?': 'not sorted yet'};
+function agentCard(obj, keys, isDay) {  // where your hours went per agent: chats with it, and its job done by hand
+  const box = document.getElementById('agents'), card = document.getElementById('agentcard'), N = D.agent_names || {};
+  const ag = obj.agents || {}, M = obj.agent_msgs || {}; box.replaceChildren();
+  for (const k of Object.keys(M)) if (N[k] && !ag[k]) ag[k] = [0, 0, []];  // messages written while the window was elsewhere
+  const rows = Object.entries(ag).filter(([k]) => N[k]).map(([k, [c, h, list]]) => [k, c, h, list]).sort((a, b) => b[1] + b[2] - a[1] - a[2]);
+  card.hidden = !rows.length;
+  if (card.hidden) return;
+  const tot = rows.reduce((p, r) => p + r[1] + r[2], 0), inChats = rows.reduce((p, r) => p + r[1], 0);
+  const ci = D.categories.findIndex(n => /code/i.test(n)), chatC = ci >= 0 ? color(ci) : 'var(--navy)';
+  box.append(el('p', 'note', `${dur(tot)} went to your agents' areas: ${dur(inChats)} in Claude chats with them (steering, building, fixing), ` +
+    `${dur(tot - inChats)} by hand in their tools (their job, done by you). Most time: ${N[rows[0][0]]}, ${dur(rows[0][1] + rows[0][2])}.` +
+    (Object.keys(M).length ? ` Most messages from you: ${N[topMsg(M, N)]}, ${M[topMsg(M, N)]}.` : '')));
+  const lg = el('div', 'legend mini2');
+  for (const [txt, c] of [['In Claude chats', chatC], ['By hand in its tools', 'var(--neutral)']]) { const s = el('span'), w = el('span', 'sw'); w.style.background = c; s.append(w, document.createTextNode(txt)); lg.append(s); }
+  box.append(lg);
+  if (Object.keys(M).length) { const hd = el('div', 'row hdr'); hd.append(el('div'), el('div'), el('div', 'val', 'time'), el('div', 'pct', 'msgs')); box.append(hd); }
+  const [pk, plabel] = isDay ? [[], ''] : previous(keys), before = pk.length ? merge(pk).agents || {} : null;
+  const max = rows[0][1] + rows[0][2];
+  for (const [k, c, h, list] of rows) {
+    const row = barRow(N[k], c + h, max, tot, null, ''), trk = row.querySelector('.trk');
+    if (Object.keys(M).length) row.querySelector('.pct').textContent = M[k] || 0;
+    trk.replaceChildren(); trk.classList.add('two');
+    for (const [v, col] of [[c, chatC], [h, 'var(--neutral)']]) { if (!v) continue; const b = el('div', 'b'); b.style.width = (v / max * 100) + '%'; b.style.background = col; trk.append(b); }
+    const was = before ? (before[k] ? before[k][0] + before[k][1] : 0) : null;
+    row.dataset.tip = `${N[k]}: ${dur(c + h)}, ${dur(c)} in chats, ${dur(h)} by hand, ${M[k] || 0} messages from you` + (was != null ? `; ${plabel}: ${dur(was)}` : '');
+    box.append(expandable(row, list.map(([w, kind, s]) => [w, kind === 'chat' ? 'chat' : 'by hand', s, `${w}\n${kind === 'chat' ? 'Claude chat' : 'by hand'}  ${dur(s)}`])));
+  }
+  const other = Object.keys(OTHER_AGENTS).filter(k => ag[k]).map(k => `${OTHER_AGENTS[k]} ${dur(ag[k][0] + ag[k][1])}`);
+  box.append(el('p', 'fine', (other.length ? `Chats outside the agents: ${other.join(', ')}. ` : '') +
+    'A chat counts for the agent whose area its work is mostly in (sorted by Claude from your messages, again when the chat grows). msgs = messages you wrote in its chats: a chat works while you are in other windows, so they show the steering its screen time misses. Meetings and calls are left out.'));
 }
 
 function previous(keys) {  // the stretch to compare with, and what to call it
@@ -2497,7 +2725,7 @@ function render() {
   document.getElementById('weekcard').hidden = isDay;
   if (isDay) { legend(obj, 'legend'); timeline(obj); hours(obj); logTable(obj); }
   else { legend(obj, 'wlegend'); perDay(keys); }
-  tiles(obj, isDay, note); salesCard(obj); focusCard(keys, isDay); cats(obj); clients(obj); meetings(obj, isDay); apps(obj); sites(obj); trend();
+  tiles(obj, isDay, note); salesCard(obj); focusCard(keys, isDay); agentCard(obj, keys, isDay); cats(obj); clients(obj); meetings(obj, isDay); apps(obj); sites(obj); trend();
   shown = keys;
 }
 let shown = [];

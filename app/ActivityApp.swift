@@ -3,7 +3,8 @@
 // plus today's time in the menu bar (a red dot while on a call). The window can stay on top or sit on the
 // desktop behind other windows. Code on GitHub and "Report a problem" are in the menus.
 // It only reads widget.json (written by the tracker every 30 s) and draws widget.html from its own bundle;
-// it records nothing itself. Started at login with --login (menu bar only, unless pinned to the desktop).
+// it records nothing itself. A widget: drag the window's edge (or Size in the menus) to make it wider, the height
+// follows the panel; Edit widget (⌘E, or right-click the panel) adds, removes, resizes and moves its blocks. Started at login with --login (menu bar only, unless pinned to the desktop).
 // RM's Mac builds it with `activity_tracker.py install-widget`; the public app with build.sh.
 import AppKit
 import WebKit
@@ -15,7 +16,9 @@ let issuesURL = URL(string: "https://github.com/rmmarketingmcc/rm-activity/issue
 let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
 
 final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKScriptMessageHandler, WKNavigationDelegate {
-    let width: CGFloat = 340
+    let width: CGFloat = 340   // the first time; after that the width you dragged it to (frame autosave)
+    let minWidth: CGFloat = 280, maxWidth: CGFloat = 1200   // at actual size; text size scales both
+    let sizes: [(String, CGFloat)] = [("Small", 290), ("Medium", 340), ("Large", 460), ("Wide", 680)]
     let dataURL: URL
     let htmlURL: URL
     let pageURL: URL
@@ -28,6 +31,8 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var state = "stopped"
     var dayStart = "00:00"   // when a day starts, from widget.json (the tracker's current setting)
     let dayStarts = ["00:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00"]
+    var editing = false
+    var pendingHeight: CGFloat?   // a height the panel asked for while the edge was being dragged
 
     var zoom: CGFloat {  // text size, ⌘+ / ⌘- / ⌘0
         get { CGFloat(UserDefaults.standard.object(forKey: "zoom") as? Double ?? 1.0) }
@@ -43,6 +48,18 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         super.init()
     }
 
+    /// Which blocks show, in which order and size: JSON from the panel ({order, hidden, big}), "null" = the standard.
+    var layout: String {
+        get {
+            guard let s = UserDefaults.standard.string(forKey: "layout"), let d = s.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: d)) != nil else { return "null" }
+            return s
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "layout") }
+    }
+
+    var contentWidth: CGFloat { window.contentRect(forFrameRect: window.frame).width }
+
     /// "normal" | "top" (floats over other windows) | "desktop" (behind every window, on the wallpaper)
     var level: String {
         get { UserDefaults.standard.string(forKey: "windowLevel") ?? "normal" }
@@ -56,7 +73,7 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             NSApp.applicationIconImage = icon
         }
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 560),
-                          styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "RM Activity"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden   // the panel has its own header
@@ -64,6 +81,7 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.appearance = NSAppearance(named: .darkAqua)
         window.isReleasedWhenClosed = false
         window.delegate = self
+        window.standardWindowButton(.zoomButton)?.isEnabled = false   // a widget: no full screen, no zoom
         web = makeWeb()
         web.autoresizingMask = [.width, .height]
         window.contentView = web
@@ -103,7 +121,10 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return w
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { push() }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        web.evaluateJavaScript("window.setLayout && window.setLayout(\(layout))", completionHandler: nil)
+        push()
+    }
 
     func push() {
         guard !json.isEmpty else { return }
@@ -192,7 +213,7 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             window.collectionBehavior = [.canJoinAllSpaces, .stationary]
         default:
             window.level = .normal
-            window.collectionBehavior = []
+            window.collectionBehavior = [.fullScreenNone]
         }
     }
 
@@ -211,6 +232,92 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func area(_ r: NSRect) -> CGFloat { r.isNull ? 0 : r.width * r.height }
+
+    // MARK: size (drag the edge: the width is yours, the height always fits the panel)
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        NSSize(width: min(max(frameSize.width, minWidth * zoom), maxWidth * zoom), height: sender.frame.height)
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        if let h = pendingHeight { pendingHeight = nil; fitHeight(h) }
+    }
+
+    func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool { false }
+
+    /// The window takes the panel's height (in CSS px, so times the text size), keeping its top edge where it is.
+    func fitHeight(_ panel: CGFloat) {
+        if window.inLiveResize { pendingHeight = panel; return }
+        let maxH = ((window.screen ?? NSScreen.main)?.visibleFrame.height ?? 900) - 40
+        let h = min(max(panel * zoom, 100), maxH)
+        let content = window.contentRect(forFrameRect: window.frame)
+        let w = min(max(content.width, minWidth * zoom), maxWidth * zoom)
+        if abs(content.height - h) > 1 || abs(content.width - w) > 1 {
+            var f = window.frameRect(forContentRect: NSRect(x: content.minX, y: content.maxY - h, width: w, height: h))
+            f.origin.y = window.frame.maxY - f.height
+            window.setFrame(f, display: true)
+            keepOnScreen()
+        }
+    }
+
+    /// A new width (Size menu, text size). A window on the right half of the screen grows to the left.
+    func setWidth(_ w: CGFloat) {
+        var f = window.frame
+        let right = f.midX > ((window.screen ?? NSScreen.main)?.visibleFrame.midX ?? 0)
+        let newW = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: min(max(w, minWidth * zoom), maxWidth * zoom), height: 10)).width
+        if right { f.origin.x = f.maxX - newW }
+        f.size.width = newW
+        window.setFrame(f, display: true)
+        keepOnScreen()
+        push()   // the panel reflows and sends its new height
+    }
+
+    @objc func chooseSize(_ sender: NSMenuItem) {
+        if let w = sender.representedObject as? Double { setWidth(CGFloat(w) * zoom) }
+    }
+
+    func sizeItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Size", action: nil, keyEquivalent: "")
+        let sub = NSMenu(title: "Size")
+        for (name, w) in sizes {
+            let it = entry(name, #selector(chooseSize(_:)), on: abs(contentWidth - w * zoom) < 3)
+            it.representedObject = Double(w)
+            sub.addItem(it)
+        }
+        let hint = NSMenuItem(title: "Or drag the window's edge", action: nil, keyEquivalent: "")
+        hint.isEnabled = false
+        sub.addItem(.separator())
+        sub.addItem(hint)
+        sub.delegate = self
+        item.submenu = sub
+        return item
+    }
+
+    /// Edit mode in the panel: remove, add, resize and move blocks.
+    @objc func toggleEdit() {
+        let on = !editing
+        if on {
+            showWindow()
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
+        web.evaluateJavaScript("window.setEditing && window.setEditing(\(on))", completionHandler: nil)
+    }
+
+    var editTitle: String { editing ? "Done editing" : "Edit widget..." }
+
+    /// Right-click on the panel.
+    func showContextMenu() {
+        let m = NSMenu()
+        m.addItem(entry(editTitle, #selector(toggleEdit)))
+        m.addItem(sizeItem())
+        m.addItem(.separator())
+        m.addItem(entry("Keep on top", #selector(toggleTop), on: level == "top"))
+        m.addItem(entry("Pin to the desktop", #selector(toggleDesktop), on: level == "desktop"))
+        m.addItem(.separator())
+        m.addItem(entry("Open full page", #selector(openPage)))
+        m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
 
     // MARK: menus
 
@@ -233,6 +340,9 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         app.addItem(entry("Quit RM Activity", #selector(quitApp), "q"))
         let view = NSMenu(title: "View")
         view.addItem(entry("Open full page", #selector(openPage), "o"))
+        view.addItem(.separator())
+        view.addItem(entry("Edit widget...", #selector(toggleEdit), "e"))
+        view.addItem(sizeItem())
         view.addItem(.separator())
         view.addItem(entry("Keep on top", #selector(toggleTop), "t"))
         view.addItem(entry("Pin to the desktop", #selector(toggleDesktop)))
@@ -263,7 +373,14 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             for it in menu.items { it.state = (it.representedObject as? String) == dayStart ? .on : .off }
             return
         }
+        if menu.title == "Size" {
+            for it in menu.items {
+                if let w = it.representedObject as? Double { it.state = abs(contentWidth - CGFloat(w) * zoom) < 3 ? .on : .off }
+            }
+            return
+        }
         if menu.title == "View" {
+            menu.items.first { $0.action == #selector(toggleEdit) }?.title = editTitle
             menu.items.first { $0.action == #selector(toggleTop) }?.state = level == "top" ? .on : .off
             menu.items.first { $0.action == #selector(toggleDesktop) }?.state = level == "desktop" ? .on : .off
             return
@@ -276,6 +393,8 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(.separator())
         menu.addItem(entry(window.isVisible && !window.isMiniaturized ? "Hide window" : "Show window", #selector(toggleWindow)))
         menu.addItem(entry("Open full page", #selector(openPage)))
+        menu.addItem(entry(editTitle, #selector(toggleEdit)))
+        menu.addItem(sizeItem())
         menu.addItem(.separator())
         menu.addItem(entry("Keep on top", #selector(toggleTop), on: level == "top"))
         menu.addItem(entry("Pin to the desktop", #selector(toggleDesktop), on: level == "desktop"))
@@ -325,14 +444,10 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc func actualSize() { setZoom(1.0) }
 
     func setZoom(_ z: CGFloat) {
+        let old = zoom
         zoom = min(max((z * 10).rounded() / 10, 0.8), 1.6)
         web.pageZoom = zoom
-        var f = window.frame
-        let top = f.maxY
-        f.size.width = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: width * zoom, height: 10)).width
-        f.origin.y = top - f.height
-        window.setFrame(f, display: true)
-        push()   // the panel re-measures itself and sends its new height
+        setWidth(contentWidth / old * zoom)   // the same layout, bigger or smaller; the panel sends its new height
     }
 
     @objc func openPage() { NSWorkspace.shared.open(pageURL) }
@@ -363,19 +478,33 @@ final class ActivityApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case "report":
             reportProblem()
         case "size":  // the window follows the panel's height, keeping its top edge where it is
-            let maxH = (window.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
-            let h = min(max(CGFloat(body["h"] as? Double ?? 560) * zoom, 180), maxH - 40)
-            let content = window.contentRect(forFrameRect: window.frame)
-            if abs(content.height - h) > 1 || abs(content.width - width * zoom) > 1 {
-                var f = window.frameRect(forContentRect: NSRect(x: content.minX, y: content.maxY - h, width: width * zoom, height: h))
-                f.origin.y = window.frame.maxY - f.height
-                window.setFrame(f, display: true)
-                keepOnScreen()
-            }
+            fitHeight(CGFloat(body["h"] as? Double ?? 560))
+        case "menu":
+            showContextMenu()
+        case "layout":
+            if let s = body["layout"] as? String { layout = s }
+        case "editing":
+            editing = body["on"] as? Bool ?? false
         default:
             break
         }
     }
+}
+
+// One copy only (Rasmus 2026-12-14: two RM Activity icons in the Dock). macOS reopens the app at login and launchd
+// starts it as well; a lock held for the app's whole life makes the second copy hand over to the first and quit.
+// exit(0) is a clean exit, so launchd's KeepAlive does not start it again.
+let lockDir = NSHomeDirectory() + "/Library/Application Support/RM Activity"
+try? FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: true)
+let lockFD = open(lockDir + "/app.lock", O_CREAT | O_RDWR, 0o644)
+if lockFD >= 0 && flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
+    let me = ProcessInfo.processInfo.processIdentifier
+    if !CommandLine.arguments.contains("--login"),
+       let other = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+           .first(where: { $0.processIdentifier != me }) {
+        other.activate(options: [])
+    }
+    exit(0)
 }
 
 let app = NSApplication.shared
